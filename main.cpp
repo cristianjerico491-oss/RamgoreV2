@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <time.h>
 
-MYMODCFG(net.user.ramgore, RamGore, 2.1, Kamu)
+MYMODCFG(net.user.ramgore, RamGore, 2.2, Kamu)
 
 #define OFF_CALC_DAMAGER        0x00
 #define OFF_CALC_WEAPON         0x0C
@@ -18,9 +18,9 @@ MYMODCFG(net.user.ramgore, RamGore, 2.1, Kamu)
 #define WEAPON_RUNOVERBYCAR     52
 
 ConfigEntry* cfgMinSpeedKmh     = nullptr;
-ConfigEntry* cfgKmhPerPart      = nullptr;
-ConfigEntry* cfgMaxLimbs        = nullptr;
+ConfigEntry* cfgHitCooldownMs   = nullptr;
 ConfigEntry* cfgBloodIntensity  = nullptr;
+ConfigEntry* cfgChancePercent   = nullptr;
 
 struct CVector {
     float x, y, z;
@@ -38,10 +38,10 @@ struct RwMatrix {
 struct GorePedEntry {
     void* ped;
     uint8_t severedMask;
-    bool headTriggered;
+    uint32_t lastHitTimeMs;
 };
 
-#define MAX_GORE_PEDS 48
+#define MAX_GORE_PEDS 64
 GorePedEntry g_GorePeds[MAX_GORE_PEDS];
 
 uintptr_t pGTASA = 0;
@@ -55,6 +55,14 @@ int (*RpHAnimIDGetIndex)(void* hierarchy, int boneTag) = nullptr;
 RwMatrix* (*RpHAnimHierarchyGetMatrixArray)(void* hierarchy) = nullptr;
 void* g_fx = nullptr;
 
+// Helper waktu presisi milidetik untuk mencegah multi-trigger dalam 1 kali tabrakan
+uint32_t GetTimeMs()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((ts.tv_sec * 1000ULL) + (ts.tv_nsec / 1000000ULL));
+}
+
 inline bool IsPedValid(void* ped) {
     if (!ped) return false;
     uintptr_t rwObject = *(uintptr_t*)((uintptr_t)ped + OFF_ENTITY_RWOBJ);
@@ -67,7 +75,6 @@ inline CVector GetEntityPos(void* entity) {
     return *(CVector*)((uintptr_t)entity + 0x04);
 }
 
-// Mengecilkan matriks tulang anggota tubuh ke 0.0f sehingga lengan/kaki benar-benar terputus secara visual
 void CollapseBone(void* hierarchy, RwMatrix* matrices, int boneTag)
 {
     if (!hierarchy || !matrices || !RpHAnimIDGetIndex) return;
@@ -92,34 +99,32 @@ void ApplySeveredLimbsVisual(void* ped, uint8_t mask)
     RwMatrix* matrices = RpHAnimHierarchyGetMatrixArray(hierarchy);
     if (!matrices) return;
 
-    // Bit 1: Lengan Kanan (Bahu, Siku, Tangan, Jari: bone tag 22..26)
+    // Bit 1: Lengan Kanan (bone tag 22..26)
     if (mask & (1 << 1)) {
         for (int b = 22; 26 >= b; b++) CollapseBone(hierarchy, matrices, b);
     }
-    // Bit 2: Lengan Kiri (Bahu, Siku, Tangan, Jari: bone tag 32..36)
+    // Bit 2: Lengan Kiri (bone tag 32..36)
     if (mask & (1 << 2)) {
         for (int b = 32; 36 >= b; b++) CollapseBone(hierarchy, matrices, b);
     }
-    // Bit 3: Kaki Kanan (Paha, Betis, Telapak Kaki: bone tag 41..44)
+    // Bit 3: Kaki Kanan (bone tag 41..44)
     if (mask & (1 << 3)) {
         for (int b = 41; 44 >= b; b++) CollapseBone(hierarchy, matrices, b);
     }
-    // Bit 4: Kaki Kiri (Paha, Betis, Telapak Kaki: bone tag 51..54)
+    // Bit 4: Kaki Kiri (bone tag 51..54)
     if (mask & (1 << 4)) {
         for (int b = 51; 54 >= b; b++) CollapseBone(hierarchy, matrices, b);
     }
 }
 
-void RegisterGorePed(void* ped, uint8_t mask, float vx, float vy, float speedKmh)
+// Memutus HANYA 1 bagian tubuh acak yang belum putus setiap 1 kali tabrakan valid
+void SeverSingleRandomLimb(void* ped, float vx, float vy)
 {
     if (!IsPedValid(ped)) return;
 
-    // Bit 0: Kepala putus menggunakan fungsi resmi RemoveBodyPart
-    if ((mask & (1 << 0)) && RemoveBodyPart) {
-        RemoveBodyPart(ped, 3, 0);
-    }
+    uint32_t now = GetTimeMs();
+    uint32_t cooldown = (uint32_t)(cfgHitCooldownMs ? cfgHitCooldownMs->GetInt() : 650);
 
-    // Simpan mask lengan/kaki ke daftar ped aktif agar terus dipertahankan saat render
     int slot = -1;
     for (int i = 0; MAX_GORE_PEDS > i; i++) {
         if (g_GorePeds[i].ped == ped) {
@@ -128,36 +133,60 @@ void RegisterGorePed(void* ped, uint8_t mask, float vx, float vy, float speedKmh
         }
         if (slot == -1 && (!g_GorePeds[i].ped || !IsPedValid(g_GorePeds[i].ped))) {
             slot = i;
+            g_GorePeds[i].ped = nullptr;
+            g_GorePeds[i].severedMask = 0;
+            g_GorePeds[i].lastHitTimeMs = 0;
         }
     }
 
-    if (slot != -1) {
-        g_GorePeds[slot].ped = ped;
-        g_GorePeds[slot].severedMask |= mask;
-        g_GorePeds[slot].headTriggered = true;
+    if (slot == -1) return;
+
+    // Cek cooldown: jangan putus bagian tubuh lagi jika masih dalam rentang benturan yang sama (< 650ms)
+    if (g_GorePeds[slot].ped == ped && (now - g_GorePeds[slot].lastHitTimeMs) < cooldown) {
+        return;
     }
 
-    // Semburan darah sesuai jumlah bagian tubuh yang putus
+    // Jika semua 5 bagian (bit 0..4 = 0x1F) sudah putus, selesai
+    uint8_t currentMask = (g_GorePeds[slot].ped == ped) ? g_GorePeds[slot].severedMask : 0;
+    if ((currentMask & 0x1F) == 0x1F) return;
+
+    // Kumpulkan bagian tubuh mana saja yang MASIH UTUH
+    int availableLimbs[5];
+    int count = 0;
+    for (int bit = 0; 5 > bit; bit++) {
+        if (!(currentMask & (1 << bit))) {
+            availableLimbs[count++] = bit;
+        }
+    }
+    if (count == 0) return;
+
+    // Pilih 1 bagian tubuh secara acak dari yang masih utuh
+    int chosenBit = availableLimbs[rand() % count];
+
+    g_GorePeds[slot].ped = ped;
+    g_GorePeds[slot].severedMask = currentMask | (1 << chosenBit);
+    g_GorePeds[slot].lastHitTimeMs = now;
+
+    // Jika yang terpilih adalah kepala (bit 0), panggil RemoveBodyPart(ped, 3, 0)
+    if (chosenBit == 0 && RemoveBodyPart) {
+        RemoveBodyPart(ped, 3, 0);
+    }
+
+    // Semburan darah terfokus pada bagian tubuh yang baru saja putus
     if (AddBlood && g_fx) {
         int intensity = cfgBloodIntensity ? cfgBloodIntensity->GetInt() : 16;
-        CVector pedPos = GetEntityPos(ped);
+        CVector bPos = GetEntityPos(ped);
+        bPos.z += (chosenBit == 0) ? 0.72f : (2 >= chosenBit ? 0.42f : -0.15f);
 
-        for (int bit = 0; 5 > bit; bit++) {
-            if (mask & (1 << bit)) {
-                CVector bPos = pedPos;
-                bPos.z += (bit == 0) ? 0.72f : (2 >= bit ? 0.42f : -0.15f);
-                CVector spreadDir = {
-                    vx * 0.65f + ((rand() % 100 - 50) * 0.0045f),
-                    vy * 0.65f + ((rand() % 100 - 50) * 0.0045f),
-                    0.35f + ((rand() % 50) * 0.005f)
-                };
-                AddBlood(g_fx, bPos, spreadDir, intensity, 1.0f);
-            }
-        }
+        CVector spreadDir = {
+            vx * 0.65f + ((rand() % 100 - 50) * 0.0045f),
+            vy * 0.65f + ((rand() % 100 - 50) * 0.0045f),
+            0.35f + ((rand() % 50) * 0.005f)
+        };
+        AddBlood(g_fx, bPos, spreadDir, intensity, 1.0f);
     }
 }
 
-// Hook CPed::Render: sembunyikan matriks tulang lengan/kaki setiap frame
 DECL_HOOKv(PedRender, void* ped)
 {
     if (ped && IsPedValid(ped)) {
@@ -195,34 +224,15 @@ DECL_HOOKv(ComputeDamageResponse, void* calc, void* ped, void* damageResponse, b
     float rawSpeed = sqrtf(vx * vx + vy * vy + vz * vz);
 
     float speedKmh = rawSpeed * 180.0f;
-    float minSpeed = cfgMinSpeedKmh ? cfgMinSpeedKmh->GetFloat() : 60.0f;
+    float minSpeed = cfgMinSpeedKmh ? cfgMinSpeedKmh->GetFloat() : 65.0f;
 
     if (speedKmh >= minSpeed)
     {
-        float stepKmh = cfgKmhPerPart ? cfgKmhPerPart->GetFloat() : 14.0f;
-        if (1.0f > stepKmh) stepKmh = 1.0f;
-
-        int maxAllowed = cfgMaxLimbs ? cfgMaxLimbs->GetInt() : 5;
-        if (maxAllowed > 5) maxAllowed = 5;
-
-        int totalParts = 2 + (int)((speedKmh - minSpeed) / stepKmh);
-        if (totalParts > maxAllowed) totalParts = maxAllowed;
-
-        // Acak bagian tubuh mana saja yang putus (0=Kepala, 1=Lengan Kanan, 2=Lengan Kiri, 3=Kaki Kanan, 4=Kaki Kiri)
-        int indices[5] = { 0, 1, 2, 3, 4 };
-        for (int a = 4; a > 0; a--) {
-            int b = rand() % (a + 1);
-            int tmp = indices[a];
-            indices[a] = indices[b];
-            indices[b] = tmp;
+        // Peluang putus per benturan (default 75% supaya tidak 100% langsung putus di senggolan tipis)
+        int chance = cfgChancePercent ? cfgChancePercent->GetInt() : 75;
+        if ((rand() % 100) < chance) {
+            SeverSingleRandomLimb(ped, vx, vy);
         }
-
-        uint8_t chosenMask = 0;
-        for (int i = 0; totalParts > i; i++) {
-            chosenMask |= (1 << indices[i]);
-        }
-
-        RegisterGorePed(ped, chosenMask, vx, vy, speedKmh);
     }
 }
 
@@ -231,9 +241,10 @@ extern "C" void OnModLoad()
     srand(time(nullptr));
     logger->SetTag("RamGore");
 
-    cfgMinSpeedKmh    = cfg->Bind("MinSpeedKmh", 60.0f, "General");
-    cfgKmhPerPart     = cfg->Bind("KmhPerExtraPart", 14.0f, "General");
-    cfgMaxLimbs       = cfg->Bind("MaxLimbsRemoved", 5, "General");
+    // Pengaturan otomatis di configs/RamGore.ini (bisa diedit bebas kapan saja)
+    cfgMinSpeedKmh    = cfg->Bind("MinSpeedKmh", 65.0f, "General");
+    cfgHitCooldownMs  = cfg->Bind("HitCooldownMs", 650, "General");
+    cfgChancePercent  = cfg->Bind("SeverChancePercent", 75, "General");
     cfgBloodIntensity = cfg->Bind("BloodAmount", 16, "Effects");
     cfg->Save();
 
