@@ -621,3 +621,18 @@ extern "C" void OnModLoad()
 
     SET_TO(CalcScreenCoors,                  aml->GetSym(hGTASA, "_ZN7CSprite15CalcScreenCoorsERK7CVectorPS0_PfS4_bb"));
     SET_TO(RenderOneXLUSprite_Rotate_Aspect, aml->GetSym(hGTASA, "_ZN7CSprite32RenderOneXLUSprite_Rotate_AspectEffffffhhhsffh"));
+    SET_TO(InitSpriteBuffer,                 aml->GetSym(hGTASA, "_ZN7CSprite16InitSpriteBufferEv"));
+    SET_TO(FlushSpriteBuffer,                aml->GetSym(hGTASA, "_ZN7CSprite17FlushSpriteBufferEv"));
+    SET_TO(RwRenderStateSet,                 aml->GetSym(hGTASA, "_Z16RwRenderStateSet13RwRenderStatePv"));
+
+    uintptr_t symDamageCalc = aml->GetSym(
+        hGTASA,
+        "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"
+    );
+    uintptr_t symPedRender = aml->GetSym(hGTASA, "_ZN4CPed6RenderEv");
+    uintptr_t symRenderEffects = aml->GetSym(hGTASA, "_Z13RenderEffectsv");
+
+    if (symDamageCalc)    HOOK(ComputeDamageResponse, symDamageCalc);
+    if (symPedRender)     HOOK(PedRender, symPedRender);
+    if (symRenderEffects) HOOK(RenderEffects, symRenderEffects);
+}
