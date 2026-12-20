@@ -252,3 +252,44 @@ DECL_HOOKv(ComputeDamageResponse, void* calc, void* ped, void* damageResponse, b
         }
     }
     if (forceLethal && damageResponse) *(float*)((uintptr_t)damageResponse + 0x00) = 9999.0f;
+    ComputeDamageResponse(calc, ped, damageResponse, bSpeak);
+}
+
+extern "C" void OnModLoad() {
+    srand(time(nullptr));
+    logger->SetTag("RamGore");
+
+    cfgMinSpeedKmh   = cfg->Bind("MinSpeedKmh", 65.0f, "General");
+    cfgHitCooldownMs = cfg->Bind("HitCooldownMs", 650, "General");
+    cfgChancePercent = cfg->Bind("SeverChancePercent", 85, "General");
+    cfgSpawnLimbObjs = cfg->Bind("SpawnRollingLimbObjects", true, "General");
+    cfgBloodCount    = cfg->Bind("BloodAmount", 25, "Effects");
+    cfg->Save();
+
+    pGTASA = aml->GetLib("libGTASA.so");
+    hGTASA = aml->GetLibHandle("libGTASA.so");
+    if (!pGTASA || !hGTASA) return;
+
+    SET_TO(FindPlayerPed,                    aml->GetSym(hGTASA, "_Z13FindPlayerPedi"));
+    SET_TO(RemoveBodyPart,                   aml->GetSym(hGTASA, "_ZN4CPed14RemoveBodyPartEia"));
+    SET_TO(AddBlood,                         aml->GetSym(hGTASA, "_ZN4Fx_c8AddBloodER7CVectorS1_if"));
+    SET_TO(GetAnimHierarchyFromSkinClump,    aml->GetSym(hGTASA, "_Z29GetAnimHierarchyFromSkinClumpP7RpClump"));
+    SET_TO(RpHAnimIDGetIndex,                aml->GetSym(hGTASA, "_Z17RpHAnimIDGetIndexP16RpHAnimHierarchyi"));
+    SET_TO(RpHAnimHierarchyGetMatrixArray,   aml->GetSym(hGTASA, "_Z30RpHAnimHierarchyGetMatrixArrayP16RpHAnimHierarchy"));
+    SET_TO(FindGroundZForCoord,              aml->GetSym(hGTASA, "_ZN6CWorld19FindGroundZForCoordEff"));
+    SET_TO(CObject_Create,                   aml->GetSym(hGTASA, "_ZN7CObject6CreateEib"));
+    SET_TO(CWorld_Add,                       aml->GetSym(hGTASA, "_ZN6CWorld3AddEP7CEntity"));
+    SET_TO(CWorld_Remove,                    aml->GetSym(hGTASA, "_ZN6CWorld6RemoveEP7CEntity"));
+    SET_TO(CEntity_SetPosn,                  aml->GetSym(hGTASA, "_ZN7CEntity7SetPosnEfff"));
+    SET_TO(CStreaming_RequestModel,          aml->GetSym(hGTASA, "_ZN10CStreaming12RequestModelEii"));
+    SET_TO(CStreaming_LoadAllRequestedModels,aml->GetSym(hGTASA, "_ZN10CStreaming22LoadAllRequestedModelsEb"));
+    SET_TO(g_fx,                             aml->GetSym(hGTASA, "g_fx"));
+
+    uintptr_t symDamageCalc    = aml->GetSym(hGTASA, "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb");
+    uintptr_t symClumpRender   = aml->GetSym(hGTASA, "_Z13RpClumpRenderP7RpClump");
+    uintptr_t symRenderEffects = aml->GetSym(hGTASA, "_Z13RenderEffectsv");
+
+    if (symDamageCalc)    HOOK(ComputeDamageResponse, symDamageCalc);
+    if (symClumpRender)   HOOK(ClumpRender, symClumpRender);
+    if (symRenderEffects) HOOK(RenderEffects, symRenderEffects);
+}
