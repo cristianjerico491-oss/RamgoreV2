@@ -9,7 +9,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Ambil header AML
         run: |
-          git clone --depth 1 https://github.com /tmp/aml
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader /tmp/aml
           cp -r /tmp/aml/mod ./mod
       - name: Build armeabi-v7a
         run: $ANDROID_NDK_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk
