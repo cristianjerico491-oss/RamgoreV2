@@ -8,7 +8,7 @@
 #include <string.h>
 #include <time.h>
 
-MYMODCFG(net.user.ramgore, RamGore, 4.0, Kamu)
+MYMODCFG(net.user.ramgore, RamGore, 4.1, Kamu)
 
 #define OFF_CALC_DAMAGER        0x00
 #define OFF_CALC_WEAPON         0x0C
@@ -38,7 +38,6 @@ struct RwMatrix {
     CVector pos;      uint32_t pad3;
 };
 
-// Struktur vertex 3D RenderWare untuk RwIm3DRenderIndexedPrimitive (persis seperti libBulletWound.so!)
 struct RxObjSpace3DVertex {
     CVector objVertex;
     CVector objNormal;
@@ -49,6 +48,7 @@ struct RxObjSpace3DVertex {
 
 struct GorePedEntry {
     void* ped;
+    void* hierarchy;
     uint8_t severedMask;
     uint32_t lastHitTimeMs;
 };
@@ -84,11 +84,11 @@ struct PhysicalLimbPiece {
 GorePedEntry g_GorePeds[MAX_GORE_PEDS];
 CustomBloodParticle g_Particles[MAX_PARTICLES];
 PhysicalLimbPiece g_LimbPieces[MAX_LIMB_PIECES];
+bool g_IsRenderingDetachedPiece = false;
 
 uintptr_t pGTASA = 0;
 void* hGTASA = nullptr;
 
-// Fungsi Game & RenderWare (semua simbol terkonfirmasi dari libBulletWound.so!)
 void* (*FindPlayerPed)(int playerId) = nullptr;
 void (*RemoveBodyPart)(void* ped, int node, signed char dir) = nullptr;
 void (*AddBlood)(void* g_fx, CVector& pos, CVector& dir, int amount, float fArg) = nullptr;
@@ -99,7 +99,6 @@ float (*FindGroundZForCoord)(float x, float y) = nullptr;
 void (*RpClumpRender)(void* clump) = nullptr;
 void* g_fx = nullptr;
 
-// Fungsi Pemuat PNG
 void* (*RtPNGImageRead)(const char* filename) = nullptr;
 void* (*RwImageFindRasterFormat)(void* image, int rasterType, int* width, int* height, int* depth, int* format) = nullptr;
 void* (*RwRasterCreate)(int width, int height, int depth, int flags) = nullptr;
@@ -107,7 +106,6 @@ void* (*RwRasterSetFromImage)(void* raster, void* image) = nullptr;
 void* (*RwTextureCreate)(void* raster) = nullptr;
 void (*RwImageDestroy)(void* image) = nullptr;
 
-// Fungsi Render Im3D (teknik asli libBulletWound.so untuk merender pbh_drop_01..03!)
 void* (*RwIm3DTransform)(RxObjSpace3DVertex* pVerts, uint32_t numVerts, RwMatrix* ltm, uint32_t flags) = nullptr;
 int (*RwIm3DRenderIndexedPrimitive)(int primType, uint16_t* indices, int numIndices) = nullptr;
 int (*RwIm3DEnd)() = nullptr;
@@ -278,44 +276,35 @@ void CollapseBone(void* hierarchy, RwMatrix* matrices, int boneTag)
 {
     if (!hierarchy || !matrices || !RpHAnimIDGetIndex) return;
     int idx = RpHAnimIDGetIndex(hierarchy, boneTag);
-    if (idx >= 0) {
+    if (idx >= 0 && 32 > idx) {
         matrices[idx].right = { 0.0f, 0.0f, 0.0f };
         matrices[idx].up    = { 0.0f, 0.0f, 0.0f };
         matrices[idx].at    = { 0.0f, 0.0f, 0.0f };
     }
 }
 
-void ApplySeveredLimbsVisual(void* ped, uint8_t mask)
+void ApplySeveredMaskToHierarchy(void* hierarchy, uint8_t mask)
 {
-    if (!IsPedValid(ped) || !GetAnimHierarchyFromSkinClump || !RpHAnimHierarchyGetMatrixArray) return;
-
-    void* clump = *(void**)((uintptr_t)ped + OFF_ENTITY_RWOBJ);
-    if (!clump) return;
-
-    void* hierarchy = GetAnimHierarchyFromSkinClump(clump);
-    if (!hierarchy) return;
-
+    if (!hierarchy || !RpHAnimHierarchyGetMatrixArray) return;
     RwMatrix* matrices = RpHAnimHierarchyGetMatrixArray(hierarchy);
     if (!matrices) return;
 
-    if (mask & (1 << 0)) {
+    if (mask & 0x01) {
         for (int b = 4; 8 >= b; b++) CollapseBone(hierarchy, matrices, b);
     }
-    if (mask & (1 << 1)) {
+    if (mask & 0x02) {
         for (int b = 21; 26 >= b; b++) CollapseBone(hierarchy, matrices, b);
     }
-    if (mask & (1 << 2)) {
+    if (mask & 0x04) {
         for (int b = 31; 36 >= b; b++) CollapseBone(hierarchy, matrices, b);
     }
-    if (mask & (1 << 3)) {
+    if (mask & 0x08) {
         for (int b = 41; 44 >= b; b++) CollapseBone(hierarchy, matrices, b);
     }
-    if (mask & (1 << 4)) {
+    if (mask & 0x10) {
         for (int b = 51; 54 >= b; b++) CollapseBone(hierarchy, matrices, b);
     }
 }
-
-// Render potongan tubuh tanpa merusak matriks tulang lokal (menggeser RwFrame LTM induk + offset tulang utama)
 void RenderSingleDetachedPiece(const PhysicalLimbPiece& piece)
 {
     if (!piece.active || !IsPedValid(piece.sourcePed)) return;
@@ -339,7 +328,7 @@ void RenderSingleDetachedPiece(const PhysicalLimbPiece& piece)
     RwMatrix backupBones[32];
     for (int i = 0; 32 > i; i++) backupBones[i] = matrices[i];
 
-    int keepMin = 5, keepMax = 8; // Kepala
+    int keepMin = 5, keepMax = 8;
     float zLift = -0.60f;
     if (piece.limbType == 1)      { keepMin = 21; keepMax = 26; zLift = -0.35f; }
     else if (piece.limbType == 2) { keepMin = 31; keepMax = 36; zLift = -0.35f; }
@@ -352,7 +341,6 @@ void RenderSingleDetachedPiece(const PhysicalLimbPiece& piece)
     frameLTM->at    = { 0.0f, 0.0f, 1.0f };
     frameLTM->pos   = { piece.pos.x, piece.pos.y, piece.pos.z + zLift };
 
-    // Hanya skala right/up/at tulang non-target yang dinolkan (pos lokal dibiarkan utuh sehingga 0 garis melar!)
     int allBones[] = { 0,1,2,3,4,5,6,7,8, 21,22,23,24,25,26, 31,32,33,34,35,36, 41,42,43,44, 51,52,53,54 };
     int totalBones = sizeof(allBones) / sizeof(allBones[0]);
 
@@ -368,18 +356,18 @@ void RenderSingleDetachedPiece(const PhysicalLimbPiece& piece)
         }
     }
 
+    g_IsRenderingDetachedPiece = true;
     RpClumpRender(clump);
+    g_IsRenderingDetachedPiece = false;
 
     *frameLTM = backupFrameLTM;
     for (int i = 0; 32 > i; i++) matrices[i] = backupBones[i];
 }
 
-// Merender percikan darah PNG menggunakan RwIm3DRenderIndexedPrimitive (teknik asli libBulletWound.so!)
 void RenderBloodParticlesIm3D(void* camera)
 {
     if (!g_BloodTextures[0] || !RwIm3DTransform || !RwIm3DRenderIndexedPrimitive || !RwIm3DEnd) return;
 
-    // Ambil vektor kanan & atas kamera dari RwFrame kamera agar sprite selalu menghadap kamera (billboard 3D)
     CVector camRight = { 1.0f, 0.0f, 0.0f };
     CVector camUp    = { 0.0f, 0.0f, 1.0f };
     if (camera) {
@@ -392,10 +380,10 @@ void RenderBloodParticlesIm3D(void* camera)
     }
 
     if (RwRenderStateSet) {
-        RwRenderStateSet(12, (void*)1); // rwRENDERSTATEVERTEXALPHAENABLE = 1
-        RwRenderStateSet(10, (void*)5); // rwRENDERSTATESRCBLEND = rwBLENDSRCALPHA (5)
-        RwRenderStateSet(11, (void*)6); // rwRENDERSTATEDESTBLEND = rwBLENDINVSRCALPHA (6)
-        RwRenderStateSet(8,  (void*)0); // rwRENDERSTATEZWRITEENABLE = FALSE
+        RwRenderStateSet(12, (void*)1);
+        RwRenderStateSet(10, (void*)5);
+        RwRenderStateSet(11, (void*)6);
+        RwRenderStateSet(8,  (void*)0);
     }
 
     uint16_t quadIndices[6] = { 0, 1, 2, 0, 2, 3 };
@@ -479,6 +467,7 @@ void SeverSingleRandomLimb(void* ped, float vx, float vy)
         if (slot == -1 && (!g_GorePeds[i].ped || !IsPedValid(g_GorePeds[i].ped))) {
             slot = i;
             g_GorePeds[i].ped = nullptr;
+            g_GorePeds[i].hierarchy = nullptr;
             g_GorePeds[i].severedMask = 0;
             g_GorePeds[i].lastHitTimeMs = 0;
         }
@@ -501,12 +490,22 @@ void SeverSingleRandomLimb(void* ped, float vx, float vy)
 
     int chosenBit = availableLimbs[rand() % count];
 
+    void* clump = *(void**)((uintptr_t)ped + OFF_ENTITY_RWOBJ);
+    void* hier = (clump && GetAnimHierarchyFromSkinClump) ? GetAnimHierarchyFromSkinClump(clump) : nullptr;
+
     g_GorePeds[slot].ped = ped;
+    g_GorePeds[slot].hierarchy = hier;
     g_GorePeds[slot].severedMask = currentMask | (1 << chosenBit);
     g_GorePeds[slot].lastHitTimeMs = now;
 
-    if (chosenBit == 0 || chosenBit == 3 || chosenBit == 4) {
+    // Kepala putus (0): panggil RemoveBodyPart(ped, 3, 0) & matikan
+    if (chosenBit == 0) {
         if (RemoveBodyPart) RemoveBodyPart(ped, 3, 0);
+        *(float*)((uintptr_t)ped + OFF_PED_HEALTH) = 0.0f;
+    }
+
+    // Kaki putus (3 atau 4): matikan ped tanpa memanggil RemoveBodyPart kepala!
+    if (chosenBit == 3 || chosenBit == 4) {
         *(float*)((uintptr_t)ped + OFF_PED_HEALTH) = 0.0f;
     }
 
@@ -515,6 +514,22 @@ void SeverSingleRandomLimb(void* ped, float vx, float vy)
 
     SpawnPhysicalLimbPiece(ped, chosenBit, bPos, vx, vy);
     SpawnCustomBloodSpurt(bPos, vx, vy);
+}
+
+// Hook RpHAnimHierarchyUpdateMatrices: mengunci skala 0.0f SETELAH animasi game selesai dihitung!
+DECL_HOOK(int, HAnimUpdateMatrices, void* hierarchy)
+{
+    int res = HAnimUpdateMatrices(hierarchy);
+
+    if (hierarchy && !g_IsRenderingDetachedPiece) {
+        for (int i = 0; MAX_GORE_PEDS > i; i++) {
+            if (g_GorePeds[i].ped && g_GorePeds[i].hierarchy == hierarchy) {
+                ApplySeveredMaskToHierarchy(hierarchy, g_GorePeds[i].severedMask);
+                break;
+            }
+        }
+    }
+    return res;
 }
 
 DECL_HOOKv(FxRender, void* fx, void* camera)
@@ -565,100 +580,4 @@ DECL_HOOKv(PedRender, void* ped)
     if (ped && IsPedValid(ped)) {
         for (int i = 0; MAX_GORE_PEDS > i; i++) {
             if (g_GorePeds[i].ped == ped) {
-                // 0x19 = kepala (1) | kaki kanan (8) | kaki kiri (16) -> pastikan tetap mati permanen
-                if (g_GorePeds[i].severedMask & 0x19) {
-                    *(float*)((uintptr_t)ped + OFF_PED_HEALTH) = 0.0f;
-                }
-                ApplySeveredLimbsVisual(ped, g_GorePeds[i].severedMask);
-                break;
-            }
-        }
-    }
-    PedRender(ped);
-}
-
-DECL_HOOKv(ComputeDamageResponse, void* calc, void* ped, void* damageResponse, bool bSpeak)
-{
-    ComputeDamageResponse(calc, ped, damageResponse, bSpeak);
-
-    if (!calc || !ped) return;
-    if (FindPlayerPed && ped == FindPlayerPed(-1)) return;
-
-    void* damager = *(void**)((uintptr_t)calc + OFF_CALC_DAMAGER);
-    int weaponType = *(int*)((uintptr_t)calc + OFF_CALC_WEAPON);
-    if (!damager) return;
-
-    uint8_t entityType = (*(uint8_t*)((uintptr_t)damager + OFF_ENTITY_TYPE)) & 0x07;
-    bool isVehicleHit = (entityType == 2) ||
-                        (weaponType == 49 || weaponType == 50 ||
-                         weaponType == WEAPON_RAMMEDBYCAR || weaponType == WEAPON_RUNOVERBYCAR);
-
-    if (!isVehicleHit) return;
-
-    float vx = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED);
-    float vy = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED + 4);
-    float vz = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED + 8);
-    float rawSpeed = sqrtf(vx * vx + vy * vy + vz * vz);
-
-    float speedKmh = rawSpeed * 180.0f;
-    float minSpeed = cfgMinSpeedKmh ? cfgMinSpeedKmh->GetFloat() : 65.0f;
-
-    if (speedKmh >= minSpeed)
-    {
-        int chance = cfgChancePercent ? cfgChancePercent->GetInt() : 85;
-        if ((rand() % 100) < chance) {
-            SeverSingleRandomLimb(ped, vx, vy);
-        }
-    }
-}
-
-extern "C" void OnModLoad()
-{
-    srand(time(nullptr));
-    logger->SetTag("RamGore");
-
-    cfgMinSpeedKmh   = cfg->Bind("MinSpeedKmh", 65.0f, "General");
-    cfgHitCooldownMs = cfg->Bind("HitCooldownMs", 650, "General");
-    cfgChancePercent = cfg->Bind("SeverChancePercent", 85, "General");
-    cfgSpawnLimbObjs = cfg->Bind("SpawnRollingLimbObjects", true, "General");
-    cfgBloodCount    = cfg->Bind("CustomBloodParticles", 18, "CustomTexture");
-    cfgBloodSize     = cfg->Bind("CustomBloodSize", 0.45f, "CustomTexture");
-    cfg->Save();
-
-    pGTASA = aml->GetLib("libGTASA.so");
-    hGTASA = aml->GetLibHandle("libGTASA.so");
-    if (!pGTASA || !hGTASA) return;
-
-    SET_TO(FindPlayerPed,                  aml->GetSym(hGTASA, "_Z13FindPlayerPedi"));
-    SET_TO(RemoveBodyPart,                 aml->GetSym(hGTASA, "_ZN4CPed14RemoveBodyPartEia"));
-    SET_TO(AddBlood,                       aml->GetSym(hGTASA, "_ZN4Fx_c8AddBloodER7CVectorS1_if"));
-    SET_TO(GetAnimHierarchyFromSkinClump,  aml->GetSym(hGTASA, "_Z29GetAnimHierarchyFromSkinClumpP7RpClump"));
-    SET_TO(RpHAnimIDGetIndex,                aml->GetSym(hGTASA, "_Z17RpHAnimIDGetIndexP16RpHAnimHierarchyi"));
-    SET_TO(RpHAnimHierarchyGetMatrixArray, aml->GetSym(hGTASA, "_Z30RpHAnimHierarchyGetMatrixArrayP16RpHAnimHierarchy"));
-    SET_TO(FindGroundZForCoord,            aml->GetSym(hGTASA, "_ZN6CWorld19FindGroundZForCoordEff"));
-    SET_TO(RpClumpRender,                  aml->GetSym(hGTASA, "_Z13RpClumpRenderP7RpClump"));
-    SET_TO(g_fx,                             aml->GetSym(hGTASA, "g_fx"));
-
-    SET_TO(RtPNGImageRead,                 aml->GetSym(hGTASA, "_Z14RtPNGImageReadPKc"));
-    SET_TO(RwImageFindRasterFormat,        aml->GetSym(hGTASA, "_Z23RwImageFindRasterFormatP7RwImageiPiS1_S1_S1_"));
-    SET_TO(RwRasterCreate,                 aml->GetSym(hGTASA, "_Z14RwRasterCreateiiii"));
-    SET_TO(RwRasterSetFromImage,           aml->GetSym(hGTASA, "_Z20RwRasterSetFromImageP8RwRasterP7RwImage"));
-    SET_TO(RwTextureCreate,                aml->GetSym(hGTASA, "_Z15RwTextureCreateP8RwRaster"));
-    SET_TO(RwImageDestroy,                 aml->GetSym(hGTASA, "_Z14RwImageDestroyP7RwImage"));
-
-    SET_TO(RwIm3DTransform,                aml->GetSym(hGTASA, "_Z15RwIm3DTransformP18RxObjSpace3DVertexjP11RwMatrixTagj"));
-    SET_TO(RwIm3DRenderIndexedPrimitive,   aml->GetSym(hGTASA, "_Z28RwIm3DRenderIndexedPrimitive15RwPrimitiveTypePti"));
-    SET_TO(RwIm3DEnd,                      aml->GetSym(hGTASA, "_Z9RwIm3DEndv"));
-    SET_TO(RwRenderStateSet,               aml->GetSym(hGTASA, "_Z16RwRenderStateSet13RwRenderStatePv"));
-
-    uintptr_t symDamageCalc = aml->GetSym(
-        hGTASA,
-        "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"
-    );
-    uintptr_t symPedRender = aml->GetSym(hGTASA, "_ZN4CPed6RenderEv");
-    uintptr_t symFxRender = aml->GetSym(hGTASA, "_ZN4Fx_c6RenderEP8RwCamera");
-
-    if (symDamageCalc) HOOK(ComputeDamageResponse, symDamageCalc);
-    if (symPedRender)  HOOK(PedRender, symPedRender);
-    if (symFxRender)   HOOK(FxRender, symFxRender);
-}
+                void* clump = *(void**)((uintptr_t)ped + OFF_ENTITY_RWOBJ);
