@@ -406,3 +406,215 @@ void RenderBloodParticlesIm3D(void* camera)
 
         g_Particles[i].life += dt;
         if (g_Particles[i].life >= g_Particles[i].maxLife) {
+            g_Particles[i].active = false;
+            continue;
+        }
+
+        void* tex = g_BloodTextures[g_Particles[i].texIndex];
+        if (!tex) continue;
+
+        void* raster = *(void**)tex;
+        if (raster && RwRenderStateSet) {
+            RwRenderStateSet(1, raster);
+        }
+
+        g_Particles[i].vel.z -= 0.0085f;
+        g_Particles[i].vel.x *= 0.96f;
+        g_Particles[i].vel.y *= 0.96f;
+
+        g_Particles[i].pos.x += g_Particles[i].vel.x;
+        g_Particles[i].pos.y += g_Particles[i].vel.y;
+        g_Particles[i].pos.z += g_Particles[i].vel.z;
+        g_Particles[i].angle += g_Particles[i].rotSpeed;
+
+        float progress = g_Particles[i].life / g_Particles[i].maxLife;
+        uint32_t alpha = (uint32_t)(245.0f * (1.0f - progress));
+        uint32_t col = (alpha << 24) | 0x00FFFFFF;
+
+        float halfS = g_Particles[i].size * (0.75f + progress * 0.95f) * 0.5f;
+        float ca = cosf(g_Particles[i].angle), sa = sinf(g_Particles[i].angle);
+
+        CVector rVec = {
+            (camRight.x * ca + camUp.x * sa) * halfS,
+            (camRight.y * ca + camUp.y * sa) * halfS,
+            (camRight.z * ca + camUp.z * sa) * halfS
+        };
+        CVector uVec = {
+            (-camRight.x * sa + camUp.x * ca) * halfS,
+            (-camRight.y * sa + camUp.y * ca) * halfS,
+            (-camRight.z * sa + camUp.z * ca) * halfS
+        };
+
+        CVector p = g_Particles[i].pos;
+        RxObjSpace3DVertex verts[4];
+        verts[0] = { { p.x - rVec.x + uVec.x, p.y - rVec.y + uVec.y, p.z - rVec.z + uVec.z }, {0,0,1}, col, 0.0f, 0.0f };
+        verts[1] = { { p.x + rVec.x + uVec.x, p.y + rVec.y + uVec.y, p.z + rVec.z + uVec.z }, {0,0,1}, col, 1.0f, 0.0f };
+        verts[2] = { { p.x + rVec.x - uVec.x, p.y + rVec.y - uVec.y, p.z + rVec.z - uVec.z }, {0,0,1}, col, 1.0f, 1.0f };
+        verts[3] = { { p.x - rVec.x - uVec.x, p.y - rVec.y - uVec.y, p.z - rVec.z - uVec.z }, {0,0,1}, col, 0.0f, 1.0f };
+
+        if (RwIm3DTransform(verts, 4, nullptr, 1)) {
+            RwIm3DRenderIndexedPrimitive(3, quadIndices, 6);
+            RwIm3DEnd();
+        }
+    }
+
+    if (RwRenderStateSet) {
+        RwRenderStateSet(8, (void*)1);
+    }
+}
+
+void SeverSingleRandomLimb(void* ped, float vx, float vy)
+{
+    if (!IsPedValid(ped)) return;
+
+    uint32_t now = GetTimeMs();
+    uint32_t cooldown = (uint32_t)(cfgHitCooldownMs ? cfgHitCooldownMs->GetInt() : 650);
+
+    int slot = -1;
+    for (int i = 0; MAX_GORE_PEDS > i; i++) {
+        if (g_GorePeds[i].ped == ped) {
+            slot = i;
+            break;
+        }
+        if (slot == -1 && (!g_GorePeds[i].ped || !IsPedValid(g_GorePeds[i].ped))) {
+            slot = i;
+            g_GorePeds[i].ped = nullptr;
+            g_GorePeds[i].severedMask = 0;
+            g_GorePeds[i].lastHitTimeMs = 0;
+        }
+    }
+
+    if (slot == -1) return;
+    if (g_GorePeds[slot].ped == ped && (now - g_GorePeds[slot].lastHitTimeMs) < cooldown) return;
+
+    uint8_t currentMask = (g_GorePeds[slot].ped == ped) ? g_GorePeds[slot].severedMask : 0;
+    if ((currentMask & 0x1F) == 0x1F) return;
+
+    int availableLimbs[5];
+    int count = 0;
+    for (int bit = 0; 5 > bit; bit++) {
+        if (!(currentMask & (1 << bit))) {
+            availableLimbs[count++] = bit;
+        }
+    }
+    if (count == 0) return;
+
+    int chosenBit = availableLimbs[rand() % count];
+
+    g_GorePeds[slot].ped = ped;
+    g_GorePeds[slot].severedMask = currentMask | (1 << chosenBit);
+    g_GorePeds[slot].lastHitTimeMs = now;
+
+    if (chosenBit == 0 || chosenBit == 3 || chosenBit == 4) {
+        if (RemoveBodyPart) RemoveBodyPart(ped, 3, 0);
+        *(float*)((uintptr_t)ped + OFF_PED_HEALTH) = 0.0f;
+    }
+
+    CVector bPos = GetEntityPos(ped);
+    bPos.z += (chosenBit == 0) ? 0.72f : (2 >= chosenBit ? 0.42f : 0.15f);
+
+    SpawnPhysicalLimbPiece(ped, chosenBit, bPos, vx, vy);
+    SpawnCustomBloodSpurt(bPos, vx, vy);
+}
+
+DECL_HOOKv(FxRender, void* fx, void* camera)
+{
+    FxRender(fx, camera);
+
+    uint32_t now = GetTimeMs();
+    for (int i = 0; MAX_LIMB_PIECES > i; i++) {
+        if (!g_LimbPieces[i].active) continue;
+
+        if ((now - g_LimbPieces[i].spawnTimeMs) > 25000 || !IsPedValid(g_LimbPieces[i].sourcePed)) {
+            g_LimbPieces[i].active = false;
+            continue;
+        }
+
+        if (!g_LimbPieces[i].onGround) {
+            g_LimbPieces[i].vel.z -= 0.012f;
+            g_LimbPieces[i].pos.x += g_LimbPieces[i].vel.x;
+            g_LimbPieces[i].pos.y += g_LimbPieces[i].vel.y;
+            g_LimbPieces[i].pos.z += g_LimbPieces[i].vel.z;
+            g_LimbPieces[i].yaw   += g_LimbPieces[i].spinYaw;
+
+            float groundZ = FindGroundZForCoord ? FindGroundZForCoord(g_LimbPieces[i].pos.x, g_LimbPieces[i].pos.y) : (g_LimbPieces[i].pos.z - 0.5f);
+            float floorLevel = groundZ + 0.05f;
+
+            if (floorLevel >= g_LimbPieces[i].pos.z) {
+                g_LimbPieces[i].pos.z = floorLevel;
+
+                if (-0.04f > g_LimbPieces[i].vel.z) {
+                    g_LimbPieces[i].vel.z = -g_LimbPieces[i].vel.z * 0.35f;
+                    g_LimbPieces[i].vel.x *= 0.65f;
+                    g_LimbPieces[i].vel.y *= 0.65f;
+                } else {
+                    g_LimbPieces[i].vel = { 0.0f, 0.0f, 0.0f };
+                    g_LimbPieces[i].onGround = true;
+                }
+            }
+        }
+
+        RenderSingleDetachedPiece(g_LimbPieces[i]);
+    }
+
+    RenderBloodParticlesIm3D(camera);
+}
+
+DECL_HOOKv(PedRender, void* ped)
+{
+    if (ped && IsPedValid(ped)) {
+        for (int i = 0; MAX_GORE_PEDS > i; i++) {
+            if (g_GorePeds[i].ped == ped) {
+                if (g_GorePeds[i].severedMask & ((1 GetFloat() : 65.0f;
+
+    if (speedKmh >= minSpeed)
+    {
+        int chance = cfgChancePercent ? cfgChancePercent->GetInt() : 85;
+        if ((rand() % 100) < chance) {
+            SeverSingleRandomLimb(ped, vx, vy);
+        }
+    }
+}
+
+extern "C" void OnModLoad()
+{
+    srand(time(nullptr));
+    logger->SetTag("RamGore");
+
+    cfgMinSpeedKmh   = cfg->Bind("MinSpeedKmh", 65.0f, "General");
+    cfgHitCooldownMs = cfg->Bind("HitCooldownMs", 650, "General");
+    cfgChancePercent = cfg->Bind("SeverChancePercent", 85, "General");
+    cfgSpawnLimbObjs = cfg->Bind("SpawnRollingLimbObjects", true, "General");
+    cfgBloodCount    = cfg->Bind("CustomBloodParticles", 18, "CustomTexture");
+    cfgBloodSize     = cfg->Bind("CustomBloodSize", 0.45f, "CustomTexture");
+    cfg->Save();
+
+    pGTASA = aml->GetLib("libGTASA.so");
+    hGTASA = aml->GetLibHandle("libGTASA.so");
+    if (!pGTASA || !hGTASA) return;
+
+    SET_TO(FindPlayerPed,                  aml->GetSym(hGTASA, "_Z13FindPlayerPedi"));
+    SET_TO(RemoveBodyPart,                 aml->GetSym(hGTASA, "_ZN4CPed14RemoveBodyPartEia"));
+    SET_TO(AddBlood,                       aml->GetSym(hGTASA, "_ZN4Fx_c8AddBloodER7CVectorS1_if"));
+    SET_TO(GetAnimHierarchyFromSkinClump,  aml->GetSym(hGTASA, "_Z29GetAnimHierarchyFromSkinClumpP7RpClump"));
+    SET_TO(RpHAnimIDGetIndex,                aml->GetSym(hGTASA, "_Z17RpHAnimIDGetIndexP16RpHAnimHierarchyi"));
+    SET_TO(RpHAnimHierarchyGetMatrixArray, aml->GetSym(hGTASA, "_Z30RpHAnimHierarchyGetMatrixArrayP16RpHAnimHierarchy"));
+    SET_TO(FindGroundZForCoord,            aml->GetSym(hGTASA, "_ZN6CWorld19FindGroundZForCoordEff"));
+    SET_TO(RpClumpRender,                  aml->GetSym(hGTASA, "_Z13RpClumpRenderP7RpClump"));
+    SET_TO(g_fx,                             aml->GetSym(hGTASA, "g_fx"));
+
+    SET_TO(RtPNGImageRead,                 aml->GetSym(hGTASA, "_Z14RtPNGImageReadPKc"));
+    SET_TO(RwImageFindRasterFormat,        aml->GetSym(hGTASA, "_Z23RwImageFindRasterFormatP7RwImageiPiS1_S1_S1_"));
+    SET_TO(RwRasterCreate,                 aml->GetSym(hGTASA, "_Z14RwRasterCreateiiii"));
+    SET_TO(RwRasterSetFromImage,           aml->GetSym(hGTASA, "_Z20RwRasterSetFromImageP8RwRasterP7RwImage"));
+    SET_TO(RwTextureCreate,                aml->GetSym(hGTASA, "_Z15RwTextureCreateP8RwRaster"));
+    SET_TO(RwImageDestroy,                 aml->GetSym(hGTASA, "_Z14RwImageDestroyP7RwImage"));
+
+    SET_TO(RwIm3DTransform,                aml->GetSym(hGTASA, "_Z15RwIm3DTransformP18RxObjSpace3DVertexjP11RwMatrixTagj"));
+    SET_TO(RwIm3DRenderIndexedPrimitive,   aml->GetSym(hGTASA, "_Z28RwIm3DRenderIndexedPrimitive15RwPrimitiveTypePti"));
+    SET_TO(RwIm3DEnd,                      aml->GetSym(hGTASA, "_Z9RwIm3DEndv"));
+    SET_TO(RwRenderStateSet,               aml->GetSym(hGTASA, "_Z16RwRenderStateSet13RwRenderStatePv"));
+
+    uintptr_t symDamageCalc = aml->GetSym(
+        hGTASA,
+        "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"
