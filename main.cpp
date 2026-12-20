@@ -167,13 +167,12 @@ extern "C" void OnModLoad()
     SET_TO(RemoveBodyPart, aml->GetSym(hGTASA, "_ZN4CPed14RemoveBodyPartEia"));
     SET_TO(AddBlood,       aml->GetSym(hGTASA, "_ZN4Fx_c8AddBloodER7CVectorS1_if"));
     SET_TO(g_fx,           aml->GetSym(hGTASA, "g_fx"));
-
-    void* symDamageCalc = aml->GetSym(
+   
+    uintptr_t symDamageCalc = aml->GetSym(
         hGTASA,
         "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"
     );
-    void* symPedRender = aml->GetSym(hGTASA, "_ZN4CPed6RenderEv");
-
+    uintptr_t symPedRender = aml->GetSym(hGTASA, "_ZN4CPed6RenderEv");
     if (symDamageCalc && RemoveBodyPart) {
         HOOK(ComputeDamageResponse, symDamageCalc);
     }
