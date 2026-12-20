@@ -155,7 +155,6 @@ void EnsureCustomTexturesLoaded()
     if (!g_BloodTextures[1]) g_BloodTextures[1] = fallback;
     if (!g_BloodTextures[2]) g_BloodTextures[2] = fallback;
 }
-
 void SpawnCustomBloodSpurt(const CVector& origin, float vx, float vy)
 {
     EnsureCustomTexturesLoaded();
@@ -308,3 +307,115 @@ DECL_HOOKv(RenderEffects)
 
         g_Particles[i].pos.x += g_Particles[i].vel.x;
         g_Particles[i].pos.y += g_Particles[i].vel.y;
+        g_Particles[i].pos.z += g_Particles[i].vel.z;
+        g_Particles[i].angle += g_Particles[i].rotSpeed;
+
+        CVector screenPos;
+        float w = 0.0f, h = 0.0f;
+
+        if (CalcScreenCoors(g_Particles[i].pos, &screenPos, &w, &h, true, true)) {
+            float progress = g_Particles[i].life / g_Particles[i].maxLife;
+            uint8_t alpha = (uint8_t)(240.0f * (1.0f - progress));
+            float curSize = g_Particles[i].size * (0.7f + progress * 0.85f);
+
+            RenderOneXLUSprite_Rotate_Aspect(
+                screenPos.x, screenPos.y, screenPos.z,
+                w * curSize, h * curSize,
+                255, 255, 255, 255,
+                1.0f / screenPos.z,
+                g_Particles[i].angle,
+                alpha
+            );
+        }
+    }
+}
+
+DECL_HOOKv(PedRender, void* ped)
+{
+    if (ped && IsPedValid(ped)) {
+        for (int i = 0; MAX_GORE_PEDS > i; i++) {
+            if (g_GorePeds[i].ped == ped) {
+                ApplySeveredLimbsVisual(ped, g_GorePeds[i].severedMask);
+                break;
+            }
+        }
+    }
+    PedRender(ped);
+}
+
+DECL_HOOKv(ComputeDamageResponse, void* calc, void* ped, void* damageResponse, bool bSpeak)
+{
+    ComputeDamageResponse(calc, ped, damageResponse, bSpeak);
+
+    if (!calc || !ped) return;
+    if (FindPlayerPed && ped == FindPlayerPed(-1)) return;
+
+    void* damager = *(void**)((uintptr_t)calc + OFF_CALC_DAMAGER);
+    int weaponType = *(int*)((uintptr_t)calc + OFF_CALC_WEAPON);
+    if (!damager) return;
+
+    uint8_t entityType = (*(uint8_t*)((uintptr_t)damager + OFF_ENTITY_TYPE)) & 0x07;
+    bool isVehicleHit = (entityType == 2) ||
+                        (weaponType == 49 || weaponType == 50 ||
+                         weaponType == WEAPON_RAMMEDBYCAR || weaponType == WEAPON_RUNOVERBYCAR);
+
+    if (!isVehicleHit) return;
+
+    float vx = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED);
+    float vy = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED + 4);
+    float vz = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED + 8);
+    float rawSpeed = sqrtf(vx * vx + vy * vy + vz * vz);
+
+    float speedKmh = rawSpeed * 180.0f;
+    float minSpeed = cfgMinSpeedKmh ? cfgMinSpeedKmh->GetFloat() : 65.0f;
+
+    if (speedKmh >= minSpeed)
+    {
+        int chance = cfgChancePercent ? cfgChancePercent->GetInt() : 75;
+        if ((rand() % 100) < chance) {
+            SeverSingleRandomLimb(ped, vx, vy);
+        }
+    }
+}
+
+extern "C" void OnModLoad()
+{
+    srand(time(nullptr));
+    logger->SetTag("RamGore");
+
+    cfgMinSpeedKmh   = cfg->Bind("MinSpeedKmh", 65.0f, "General");
+    cfgHitCooldownMs = cfg->Bind("HitCooldownMs", 650, "General");
+    cfgChancePercent = cfg->Bind("SeverChancePercent", 75, "General");
+    cfgBloodCount    = cfg->Bind("CustomBloodParticles", 15, "CustomTexture");
+    cfgBloodSize     = cfg->Bind("CustomBloodSize", 0.45f, "CustomTexture");
+    cfg->Save();
+
+    pGTASA = aml->GetLib("libGTASA.so");
+    hGTASA = aml->GetLibHandle("libGTASA.so");
+    if (!pGTASA || !hGTASA) return;
+
+    SET_TO(FindPlayerPed,                    aml->GetSym(hGTASA, "_Z13FindPlayerPedi"));
+    SET_TO(RemoveBodyPart,                   aml->GetSym(hGTASA, "_ZN4CPed14RemoveBodyPartEia"));
+    SET_TO(GetAnimHierarchyFromSkinClump,    aml->GetSym(hGTASA, "_Z29GetAnimHierarchyFromSkinClumpP7RpClump"));
+    SET_TO(RpHAnimIDGetIndex,                aml->GetSym(hGTASA, "_Z17RpHAnimIDGetIndexP16RpHAnimHierarchyi"));
+    SET_TO(RpHAnimHierarchyGetMatrixArray,   aml->GetSym(hGTASA, "_Z30RpHAnimHierarchyGetMatrixArrayP16RpHAnimHierarchy"));
+
+    SET_TO(RtPNGImageRead,                   aml->GetSym(hGTASA, "_Z14RtPNGImageReadPKc"));
+    SET_TO(RwImageFindRasterFormat,          aml->GetSym(hGTASA, "_Z23RwImageFindRasterFormatP7RwImageiPiS1_S1_S1_"));
+    SET_TO(RwRasterCreate,                   aml->GetSym(hGTASA, "_Z14RwRasterCreateiiii"));
+    SET_TO(RwRasterSetFromImage,             aml->GetSym(hGTASA, "_Z20RwRasterSetFromImageP8RwRasterP7RwImage"));
+    SET_TO(RwTextureCreate,                  aml->GetSym(hGTASA, "_Z15RwTextureCreateP8RwRaster"));
+    SET_TO(RwImageDestroy,                   aml->GetSym(hGTASA, "_Z14RwImageDestroyP7RwImage"));
+
+    SET_TO(CalcScreenCoors,                  aml->GetSym(hGTASA, "_ZN7CSprite15CalcScreenCoorsERK7CVectorPS0_PfS4_bb"));
+    SET_TO(RenderOneXLUSprite_Rotate_Aspect, aml->GetSym(hGTASA, "_ZN7CSprite32RenderOneXLUSprite_Rotate_AspectEffffffhhhsffh"));
+    SET_TO(RwRenderStateSet,                 aml->GetSym(hGTASA, "_Z16RwRenderStateSet13RwRenderStatePv"));
+
+    uintptr_t symDamageCalc = aml->GetSym(
+        hGTASA,
+        "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"
+    );
+    uintptr_t symPedRender = aml->GetSym(hGTASA, "_ZN4CPed6RenderEv");
+    uintptr_t symRenderEffects = aml->GetSym(hGTASA, "_Z13RenderEffectsv");
+
+    if (symDamageCalc)    HOOK(ComputeDamageResponse, symDamageCalc);
