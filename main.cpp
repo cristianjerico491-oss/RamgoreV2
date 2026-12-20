@@ -565,7 +565,43 @@ DECL_HOOKv(PedRender, void* ped)
     if (ped && IsPedValid(ped)) {
         for (int i = 0; MAX_GORE_PEDS > i; i++) {
             if (g_GorePeds[i].ped == ped) {
-                if (g_GorePeds[i].severedMask & ((1 GetFloat() : 65.0f;
+                // 0x19 = kepala (1) | kaki kanan (8) | kaki kiri (16) -> pastikan tetap mati permanen
+                if (g_GorePeds[i].severedMask & 0x19) {
+                    *(float*)((uintptr_t)ped + OFF_PED_HEALTH) = 0.0f;
+                }
+                ApplySeveredLimbsVisual(ped, g_GorePeds[i].severedMask);
+                break;
+            }
+        }
+    }
+    PedRender(ped);
+}
+
+DECL_HOOKv(ComputeDamageResponse, void* calc, void* ped, void* damageResponse, bool bSpeak)
+{
+    ComputeDamageResponse(calc, ped, damageResponse, bSpeak);
+
+    if (!calc || !ped) return;
+    if (FindPlayerPed && ped == FindPlayerPed(-1)) return;
+
+    void* damager = *(void**)((uintptr_t)calc + OFF_CALC_DAMAGER);
+    int weaponType = *(int*)((uintptr_t)calc + OFF_CALC_WEAPON);
+    if (!damager) return;
+
+    uint8_t entityType = (*(uint8_t*)((uintptr_t)damager + OFF_ENTITY_TYPE)) & 0x07;
+    bool isVehicleHit = (entityType == 2) ||
+                        (weaponType == 49 || weaponType == 50 ||
+                         weaponType == WEAPON_RAMMEDBYCAR || weaponType == WEAPON_RUNOVERBYCAR);
+
+    if (!isVehicleHit) return;
+
+    float vx = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED);
+    float vy = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED + 4);
+    float vz = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED + 8);
+    float rawSpeed = sqrtf(vx * vx + vy * vy + vz * vz);
+
+    float speedKmh = rawSpeed * 180.0f;
+    float minSpeed = cfgMinSpeedKmh ? cfgMinSpeedKmh->GetFloat() : 65.0f;
 
     if (speedKmh >= minSpeed)
     {
@@ -618,3 +654,11 @@ extern "C" void OnModLoad()
     uintptr_t symDamageCalc = aml->GetSym(
         hGTASA,
         "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"
+    );
+    uintptr_t symPedRender = aml->GetSym(hGTASA, "_ZN4CPed6RenderEv");
+    uintptr_t symFxRender = aml->GetSym(hGTASA, "_ZN4Fx_c6RenderEP8RwCamera");
+
+    if (symDamageCalc) HOOK(ComputeDamageResponse, symDamageCalc);
+    if (symPedRender)  HOOK(PedRender, symPedRender);
+    if (symFxRender)   HOOK(FxRender, symFxRender);
+}
