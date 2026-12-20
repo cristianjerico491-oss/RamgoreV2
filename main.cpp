@@ -419,3 +419,6 @@ extern "C" void OnModLoad()
     uintptr_t symRenderEffects = aml->GetSym(hGTASA, "_Z13RenderEffectsv");
 
     if (symDamageCalc)    HOOK(ComputeDamageResponse, symDamageCalc);
+    if (symPedRender)     HOOK(PedRender, symPedRender);
+    if (symRenderEffects) HOOK(RenderEffects, symRenderEffects);
+}
