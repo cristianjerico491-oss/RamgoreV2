@@ -44,7 +44,7 @@ struct GorePedEntry {
 
 struct CustomBloodParticle {
     bool active;
-    int texIndex; // 0 = pbh_drop_01.png, 1 = pbh_drop_02.png, 2 = pbh_drop_03.png
+    int texIndex;
     CVector pos;
     CVector vel;
     float size;
@@ -63,14 +63,12 @@ CustomBloodParticle g_Particles[MAX_PARTICLES];
 uintptr_t pGTASA = 0;
 void* hGTASA = nullptr;
 
-// Fungsi CPed & RenderWare
 void* (*FindPlayerPed)(int playerId) = nullptr;
 void (*RemoveBodyPart)(void* ped, int node, signed char dir) = nullptr;
 void* (*GetAnimHierarchyFromSkinClump)(void* clump) = nullptr;
 int (*RpHAnimIDGetIndex)(void* hierarchy, int boneTag) = nullptr;
 RwMatrix* (*RpHAnimHierarchyGetMatrixArray)(void* hierarchy) = nullptr;
 
-// Fungsi pemuat gambar PNG langsung menjadi RwTexture
 void* (*RtPNGImageRead)(const char* filename) = nullptr;
 void* (*RwImageFindRasterFormat)(void* image, int rasterType, int* width, int* height, int* depth, int* format) = nullptr;
 void* (*RwRasterCreate)(int width, int height, int depth, int flags) = nullptr;
@@ -78,7 +76,6 @@ void* (*RwRasterSetFromImage)(void* raster, void* image) = nullptr;
 void* (*RwTextureCreate)(void* raster) = nullptr;
 void (*RwImageDestroy)(void* image) = nullptr;
 
-// Fungsi render sprite 3D
 bool (*CalcScreenCoors)(const CVector& posn, CVector* out, float* w, float* h, bool checkMaxVisible, bool checkMinVisible) = nullptr;
 void (*RenderOneXLUSprite_Rotate_Aspect)(float x, float y, float z, float halfW, float halfH, uint8_t r, uint8_t g, uint8_t b, int16_t intensity, float recipZ, float angle, uint8_t alpha) = nullptr;
 void (*RwRenderStateSet)(int state, void* value) = nullptr;
@@ -114,17 +111,14 @@ void* LoadPNGAsRwTexture(const char* fileName)
     char path[256];
     void* image = nullptr;
 
-    // 1. Cek di Android/data/com.rockstargames.gtasa/files/ramgore/
     snprintf(path, sizeof(path), "%s/ramgore/%s", aml->GetAndroidDataPath(), fileName);
     image = RtPNGImageRead(path);
 
-    // 2. Cadangan: cek di /sdcard/Android/data/com.rockstargames.gtasa/files/ramgore/
     if (!image) {
         snprintf(path, sizeof(path), "/sdcard/Android/data/com.rockstargames.gtasa/files/ramgore/%s", fileName);
         image = RtPNGImageRead(path);
     }
 
-    // 3. Cadangan: cek langsung di folder /sdcard/#ramgore_txd/
     if (!image) {
         snprintf(path, sizeof(path), "/sdcard/#ramgore_txd/%s", fileName);
         image = RtPNGImageRead(path);
@@ -301,3 +295,16 @@ DECL_HOOKv(RenderEffects)
         }
 
         void* tex = g_BloodTextures[g_Particles[i].texIndex];
+        if (!tex) continue;
+
+        void* raster = *(void**)tex;
+        if (raster && RwRenderStateSet) {
+            RwRenderStateSet(1, raster);
+        }
+
+        g_Particles[i].vel.z -= 0.0085f;
+        g_Particles[i].vel.x *= 0.96f;
+        g_Particles[i].vel.y *= 0.96f;
+
+        g_Particles[i].pos.x += g_Particles[i].vel.x;
+        g_Particles[i].pos.y += g_Particles[i].vel.y;
