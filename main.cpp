@@ -8,7 +8,7 @@
 #include <string.h>
 #include <time.h>
 
-MYMODCFG(net.user.ramgore, RamGore, 3.0, Kamu)
+MYMODCFG(net.user.ramgore, RamGore, 3.1, Kamu)
 
 #define OFF_CALC_DAMAGER        0x00
 #define OFF_CALC_WEAPON         0x0C
@@ -16,16 +16,9 @@ MYMODCFG(net.user.ramgore, RamGore, 3.0, Kamu)
 #define OFF_ENTITY_RWOBJ        0x18
 #define OFF_ENTITY_TYPE         0x36
 #define OFF_PHYS_SPEED          0x44
-#define OFF_PHYS_TURN           0x50
 #define OFF_PED_HEALTH          0x544
 #define WEAPON_RAMMEDBYCAR      51
 #define WEAPON_RUNOVERBYCAR     52
-
-// Model ID objek potongan tubuh bawaan GTA SA (gta3.img):
-// 2908 = Kepala terpenggal, 2906 = Lengan terputus, 2907 = Kaki terputus
-#define MODEL_SEVERED_HEAD      2908
-#define MODEL_SEVERED_ARM       2906
-#define MODEL_SEVERED_LEG       2907
 
 ConfigEntry* cfgMinSpeedKmh     = nullptr;
 ConfigEntry* cfgHitCooldownMs   = nullptr;
@@ -63,35 +56,41 @@ struct CustomBloodParticle {
     float maxLife;
 };
 
-struct SeveredLimbObject {
-    void* obj;
+// Struktur fisika potongan tubuh asli milik NPC yang terpental & jatuh ke aspal
+struct PhysicalLimbPiece {
+    bool active;
+    void* sourcePed;
+    int limbType;       // 0=Kepala, 1=Lengan Kanan, 2=Lengan Kiri, 3=Kaki Kanan, 4=Kaki Kiri
+    CVector pos;
+    CVector vel;
+    float yaw;
+    float pitch;
+    float spinYaw;
+    float spinPitch;
+    bool onGround;
     uint32_t spawnTimeMs;
 };
 
 #define MAX_GORE_PEDS   64
 #define MAX_PARTICLES   160
-#define MAX_LIMB_OBJS   40
+#define MAX_LIMB_PIECES 32
 
 GorePedEntry g_GorePeds[MAX_GORE_PEDS];
 CustomBloodParticle g_Particles[MAX_PARTICLES];
-SeveredLimbObject g_LimbObjects[MAX_LIMB_OBJS];
+PhysicalLimbPiece g_LimbPieces[MAX_LIMB_PIECES];
 
 uintptr_t pGTASA = 0;
 void* hGTASA = nullptr;
 
-// Fungsi Game & Entity/Object
+// Fungsi Game & RenderWare
 void* (*FindPlayerPed)(int playerId) = nullptr;
 void (*RemoveBodyPart)(void* ped, int node, signed char dir) = nullptr;
 void (*AddBlood)(void* g_fx, CVector& pos, CVector& dir, int amount, float fArg) = nullptr;
 void* (*GetAnimHierarchyFromSkinClump)(void* clump) = nullptr;
 int (*RpHAnimIDGetIndex)(void* hierarchy, int boneTag) = nullptr;
 RwMatrix* (*RpHAnimHierarchyGetMatrixArray)(void* hierarchy) = nullptr;
-void* (*CObject_Create)(int modelId, bool bUnused) = nullptr;
-void (*CWorld_Add)(void* entity) = nullptr;
-void (*CWorld_Remove)(void* entity) = nullptr;
-void (*CEntity_SetPosn)(void* entity, float x, float y, float z) = nullptr;
-void (*CStreaming_RequestModel)(int modelId, int flags) = nullptr;
-void (*CStreaming_LoadAllRequestedModels)(bool bPriority) = nullptr;
+float (*FindGroundZForCoord)(float x, float y) = nullptr;
+void (*RpClumpRender)(void* clump) = nullptr;
 void* g_fx = nullptr;
 
 // Fungsi Pemuat PNG
@@ -102,7 +101,7 @@ void* (*RwRasterSetFromImage)(void* raster, void* image) = nullptr;
 void* (*RwTextureCreate)(void* raster) = nullptr;
 void (*RwImageDestroy)(void* image) = nullptr;
 
-// Fungsi Sprite & Buffer Flush (kunci agar PNG muncul di layar!)
+// Fungsi Sprite & Buffer Flush
 bool (*CalcScreenCoors)(const CVector& posn, CVector* out, float* w, float* h, bool checkMaxVisible, bool checkMinVisible) = nullptr;
 void (*RenderOneXLUSprite_Rotate_Aspect)(float x, float y, float z, float halfW, float halfH, uint8_t r, uint8_t g, uint8_t b, int16_t intensity, float recipZ, float angle, uint8_t alpha) = nullptr;
 void (*InitSpriteBuffer)() = nullptr;
@@ -189,75 +188,51 @@ void EnsureCustomTexturesLoaded()
     if (!g_BloodTextures[2]) g_BloodTextures[2] = fallback;
 }
 
-// Memunculkan objek fisik potongan kepala/lengan/kaki yang terpental dan berguling di jalan
-void SpawnPhysicalSeveredPart(int chosenBit, const CVector& spawnPos, float vx, float vy)
+void SpawnPhysicalLimbPiece(void* ped, int limbType, const CVector& origin, float vx, float vy)
 {
     if (cfgSpawnLimbObjs && !cfgSpawnLimbObjs->GetBool()) return;
-    if (!CObject_Create || !CWorld_Add) return;
+    if (!IsPedValid(ped)) return;
 
-    int modelId = MODEL_SEVERED_HEAD;
-    if (chosenBit == 1 || chosenBit == 2) modelId = MODEL_SEVERED_ARM;
-    else if (chosenBit == 3 || chosenBit == 4) modelId = MODEL_SEVERED_LEG;
-
-    if (CStreaming_RequestModel && CStreaming_LoadAllRequestedModels) {
-        CStreaming_RequestModel(modelId, 2);
-        CStreaming_LoadAllRequestedModels(false);
-    }
-
-    void* obj = CObject_Create(modelId, false);
-    if (!obj) return;
-
-    if (CEntity_SetPosn) {
-        CEntity_SetPosn(obj, spawnPos.x, spawnPos.y, spawnPos.z);
-    } else {
-        uintptr_t matrix = *(uintptr_t*)((uintptr_t)obj + OFF_ENTITY_MATRIX);
-        if (matrix) *(CVector*)(matrix + 0x30) = spawnPos;
-        *(CVector*)((uintptr_t)obj + 0x04) = spawnPos;
-    }
-
-    CWorld_Add(obj);
-
-    // Beri momentum lemparan ke atas dan searah tabrakan + putaran agar menggelinding di jalan
-    CVector* objMoveSpeed = (CVector*)((uintptr_t)obj + OFF_PHYS_SPEED);
-    objMoveSpeed->x = (vx * 0.55f) + ((rand() % 100 - 50) * 0.003f);
-    objMoveSpeed->y = (vy * 0.55f) + ((rand() % 100 - 50) * 0.003f);
-    objMoveSpeed->z = 0.14f + ((rand() % 60) * 0.002f);
-
-    CVector* objTurnSpeed = (CVector*)((uintptr_t)obj + OFF_PHYS_TURN);
-    objTurnSpeed->x = ((rand() % 200 - 100) * 0.0025f);
-    objTurnSpeed->y = ((rand() % 200 - 100) * 0.0025f);
-    objTurnSpeed->z = ((rand() % 200 - 100) * 0.0025f);
-
-    // Simpan ke daftar pembersih otomatis (hapus setelah 25 detik agar tidak menumpuk di memori)
     uint32_t now = GetTimeMs();
-    int oldestSlot = 0;
+    int slot = -1;
     uint32_t oldestTime = now;
+    int oldestSlot = 0;
 
-    for (int i = 0; MAX_LIMB_OBJS > i; i++) {
-        if (g_LimbObjects[i].obj == nullptr) {
-            g_LimbObjects[i].obj = obj;
-            g_LimbObjects[i].spawnTimeMs = now;
-            return;
+    for (int i = 0; MAX_LIMB_PIECES > i; i++) {
+        if (!g_LimbPieces[i].active) {
+            slot = i;
+            break;
         }
-        if (oldestTime > g_LimbObjects[i].spawnTimeMs) {
-            oldestTime = g_LimbObjects[i].spawnTimeMs;
+        if (oldestTime > g_LimbPieces[i].spawnTimeMs) {
+            oldestTime = g_LimbPieces[i].spawnTimeMs;
             oldestSlot = i;
         }
     }
+    if (slot == -1) slot = oldestSlot;
 
-    if (g_LimbObjects[oldestSlot].obj && CWorld_Remove) {
-        CWorld_Remove(g_LimbObjects[oldestSlot].obj);
-    }
-    g_LimbObjects[oldestSlot].obj = obj;
-    g_LimbObjects[oldestSlot].spawnTimeMs = now;
+    g_LimbPieces[slot].active = true;
+    g_LimbPieces[slot].sourcePed = ped;
+    g_LimbPieces[slot].limbType = limbType;
+    g_LimbPieces[slot].pos = origin;
+    g_LimbPieces[slot].vel = {
+        (vx * 0.45f) + ((rand() % 100 - 50) * 0.0022f),
+        (vy * 0.45f) + ((rand() % 100 - 50) * 0.0022f),
+        0.13f + ((rand() % 60) * 0.0018f)
+    };
+    g_LimbPieces[slot].yaw = (float)(rand() % 360) * 0.0174533f;
+    g_LimbPieces[slot].pitch = 0.0f;
+    g_LimbPieces[slot].spinYaw = ((rand() % 200 - 100) * 0.0018f);
+    g_LimbPieces[slot].spinPitch = 0.14f;
+    g_LimbPieces[slot].onGround = false;
+    g_LimbPieces[slot].spawnTimeMs = now;
 }
 
 void SpawnCustomBloodSpurt(const CVector& origin, float vx, float vy)
 {
     EnsureCustomTexturesLoaded();
 
-    int count = cfgBloodCount ? cfgBloodCount->GetInt() : 16;
-    float baseSize = cfgBloodSize ? cfgBloodSize->GetFloat() : 0.60f;
+    int count = cfgBloodCount ? cfgBloodCount->GetInt() : 18;
+    float baseSize = cfgBloodSize ? cfgBloodSize->GetFloat() : 0.65f;
 
     if (g_BloodTextures[0]) {
         int spawned = 0;
@@ -266,20 +241,20 @@ void SpawnCustomBloodSpurt(const CVector& origin, float vx, float vy)
                 g_Particles[i].active = true;
                 g_Particles[i].texIndex = rand() % 3;
                 g_Particles[i].pos = {
-                    origin.x + ((rand() % 100 - 50) * 0.004f),
-                    origin.y + ((rand() % 100 - 50) * 0.004f),
-                    origin.z + ((rand() % 100 - 50) * 0.004f)
+                    origin.x + ((rand() % 100 - 50) * 0.005f),
+                    origin.y + ((rand() % 100 - 50) * 0.005f),
+                    origin.z + ((rand() % 100 - 50) * 0.005f)
                 };
                 g_Particles[i].vel = {
-                    (vx * 0.25f) + ((rand() % 200 - 100) * 0.0020f),
-                    (vy * 0.25f) + ((rand() % 200 - 100) * 0.0020f),
+                    (vx * 0.25f) + ((rand() % 200 - 100) * 0.0022f),
+                    (vy * 0.25f) + ((rand() % 200 - 100) * 0.0022f),
                     0.09f + ((rand() % 100) * 0.0018f)
                 };
-                g_Particles[i].size = baseSize * (0.70f + ((rand() % 70) * 0.01f));
+                g_Particles[i].size = baseSize * (0.75f + ((rand() % 70) * 0.01f));
                 g_Particles[i].angle = (float)(rand() % 360) * 0.0174533f;
                 g_Particles[i].rotSpeed = ((rand() % 200 - 100) * 0.0015f);
                 g_Particles[i].life = 0.0f;
-                g_Particles[i].maxLife = 0.55f + ((rand() % 35) * 0.01f);
+                g_Particles[i].maxLife = 0.60f + ((rand() % 35) * 0.01f);
                 spawned++;
             }
         }
@@ -320,6 +295,9 @@ void ApplySeveredLimbsVisual(void* ped, uint8_t mask)
     RwMatrix* matrices = RpHAnimHierarchyGetMatrixArray(hierarchy);
     if (!matrices) return;
 
+    if (mask & (1 << 0)) {
+        for (int b = 4; 8 >= b; b++) CollapseBone(hierarchy, matrices, b);
+    }
     if (mask & (1 << 1)) {
         for (int b = 21; 26 >= b; b++) CollapseBone(hierarchy, matrices, b);
     }
@@ -334,6 +312,62 @@ void ApplySeveredLimbsVisual(void* ped, uint8_t mask)
     }
 }
 
+// Merender potongan tubuh asli milik NPC (hanya menyisakan 1 bagian yang putus) di atas aspal
+void RenderSingleDetachedPiece(const PhysicalLimbPiece& piece)
+{
+    if (!piece.active || !IsPedValid(piece.sourcePed)) return;
+    if (!GetAnimHierarchyFromSkinClump || !RpHAnimHierarchyGetMatrixArray || !RpClumpRender) return;
+
+    void* clump = *(void**)((uintptr_t)piece.sourcePed + OFF_ENTITY_RWOBJ);
+    if (!clump) return;
+
+    void* hierarchy = GetAnimHierarchyFromSkinClump(clump);
+    if (!hierarchy) return;
+
+    RwMatrix* matrices = RpHAnimHierarchyGetMatrixArray(hierarchy);
+    if (!matrices) return;
+
+    // Simpan matriks tulang asli NPC terlebih dahulu
+    RwMatrix backup[32];
+    for (int i = 0; 32 > i; i++) backup[i] = matrices[i];
+
+    // Kecuali bagian limbType yang terputus, kecilkan semua bagian tubuh lainnya ke 0!
+    // Bone tags: 0..8 (Torso/Kepala), 21..26 (Lengan Kanan), 31..36 (Lengan Kiri), 41..44 (Kaki Kanan), 51..54 (Kaki Kiri)
+    int keepMin = 5, keepMax = 8; // Default kepala
+    if (piece.limbType == 1)      { keepMin = 21; keepMax = 26; }
+    else if (piece.limbType == 2) { keepMin = 31; keepMax = 36; }
+    else if (piece.limbType == 3) { keepMin = 41; keepMax = 44; }
+    else if (piece.limbType == 4) { keepMin = 51; keepMax = 54; }
+
+    int allBones[] = { 0,1,2,3,4,5,6,7,8, 21,22,23,24,25,26, 31,32,33,34,35,36, 41,42,43,44, 51,52,53,54 };
+    int totalBones = sizeof(allBones) / sizeof(allBones[0]);
+
+    float cy = cosf(piece.yaw), sy = sinf(piece.yaw);
+    float cp = cosf(piece.pitch), sp = sinf(piece.pitch);
+
+    for (int k = 0; totalBones > k; k++) {
+        int tag = allBones[k];
+        int idx = RpHAnimIDGetIndex(hierarchy, tag);
+        if (0 > idx || idx >= 32) continue;
+
+        if (tag >= keepMin && keepMax >= tag) {
+            // Posisikan potongan tubuh ini di titik jatuh fisika dan rotasikan agar terbaring rata di jalan
+            matrices[idx].right = { cy, sy, 0.0f };
+            matrices[idx].up    = { -sy * cp, cy * cp, sp };
+            matrices[idx].at    = { sy * sp, -cy * sp, cp };
+            matrices[idx].pos   = piece.pos;
+        } else {
+            matrices[idx].right = { 0.0f, 0.0f, 0.0f };
+            matrices[idx].up    = { 0.0f, 0.0f, 0.0f };
+            matrices[idx].at    = { 0.0f, 0.0f, 0.0f };
+        }
+    }
+
+    RpClumpRender(clump);
+
+    // Kembalikan matriks tulang asli milik NPC agar tubuh utamanya tidak ikut bergeser
+    for (int i = 0; 32 > i; i++) matrices[i] = backup[i];
+}
 void SeverSingleRandomLimb(void* ped, float vx, float vy)
 {
     if (!IsPedValid(ped)) return;
@@ -386,10 +420,10 @@ void SeverSingleRandomLimb(void* ped, float vx, float vy)
     }
 
     CVector bPos = GetEntityPos(ped);
-    bPos.z += (chosenBit == 0) ? 0.72f : (2 >= chosenBit ? 0.42f : -0.15f);
+    bPos.z += (chosenBit == 0) ? 0.72f : (2 >= chosenBit ? 0.42f : 0.15f);
 
-    // 1. Munculkan objek fisik potongan tubuh yang terpental & berguling di jalan
-    SpawnPhysicalSeveredPart(chosenBit, bPos, vx, vy);
+    // 1. Munculkan potongan tubuh asli milik NPC yang jatuh & berguling di jalan
+    SpawnPhysicalLimbPiece(ped, chosenBit, bPos, vx, vy);
 
     // 2. Muncratkan darah PNG kustom
     SpawnCustomBloodSpurt(bPos, vx, vy);
@@ -399,15 +433,49 @@ DECL_HOOKv(RenderEffects)
 {
     RenderEffects();
 
-    // Bersihkan objek potongan tubuh yang sudah lewat 25 detik
     uint32_t now = GetTimeMs();
-    for (int i = 0; MAX_LIMB_OBJS > i; i++) {
-        if (g_LimbObjects[i].obj && (now - g_LimbObjects[i].spawnTimeMs) > 25000) {
-            if (CWorld_Remove) CWorld_Remove(g_LimbObjects[i].obj);
-            g_LimbObjects[i].obj = nullptr;
+
+    // 1. Update fisika jatuh & pantulan permukaan jalan untuk setiap potongan tubuh asli NPC
+    for (int i = 0; MAX_LIMB_PIECES > i; i++) {
+        if (!g_LimbPieces[i].active) continue;
+
+        if ((now - g_LimbPieces[i].spawnTimeMs) > 25000 || !IsPedValid(g_LimbPieces[i].sourcePed)) {
+            g_LimbPieces[i].active = false;
+            continue;
         }
+
+        if (!g_LimbPieces[i].onGround) {
+            // Gravitasi jatuh ke bawah
+            g_LimbPieces[i].vel.z -= 0.012f;
+            g_LimbPieces[i].pos.x += g_LimbPieces[i].vel.x;
+            g_LimbPieces[i].pos.y += g_LimbPieces[i].vel.y;
+            g_LimbPieces[i].pos.z += g_LimbPieces[i].vel.z;
+            g_LimbPieces[i].yaw   += g_LimbPieces[i].spinYaw;
+            g_LimbPieces[i].pitch += g_LimbPieces[i].spinPitch;
+
+            float groundZ = FindGroundZForCoord ? FindGroundZForCoord(g_LimbPieces[i].pos.x, g_LimbPieces[i].pos.y) : (g_LimbPieces[i].pos.z - 0.5f);
+            float floorLevel = groundZ + 0.08f;
+
+            if (floorLevel >= g_LimbPieces[i].pos.z) {
+                g_LimbPieces[i].pos.z = floorLevel;
+
+                // Pantulan kecil saat menghantam aspal
+                if (-0.04f > g_LimbPieces[i].vel.z) {
+                    g_LimbPieces[i].vel.z = -g_LimbPieces[i].vel.z * 0.35f;
+                    g_LimbPieces[i].vel.x *= 0.65f;
+                    g_LimbPieces[i].vel.y *= 0.65f;
+                } else {
+                    g_LimbPieces[i].vel = { 0.0f, 0.0f, 0.0f };
+                    g_LimbPieces[i].pitch = 1.5708f; // Terbaring rata 90 derajat di atas aspal
+                    g_LimbPieces[i].onGround = true;
+                }
+            }
+        }
+
+        RenderSingleDetachedPiece(g_LimbPieces[i]);
     }
 
+    // 2. Render percikan darah PNG kustom dengan skala pixel layar yang terlihat jelas
     if (!g_BloodTextures[0] || !CalcScreenCoors || !RenderOneXLUSprite_Rotate_Aspect) return;
 
     if (InitSpriteBuffer) InitSpriteBuffer();
@@ -450,8 +518,10 @@ DECL_HOOKv(RenderEffects)
 
         if (CalcScreenCoors(g_Particles[i].pos, &screenPos, &w, &h, true, true)) {
             float progress = g_Particles[i].life / g_Particles[i].maxLife;
-            uint8_t alpha = (uint8_t)(250.0f * (1.0f - progress));
-            float curSize = g_Particles[i].size * (0.75f + progress * 0.90f);
+            uint8_t alpha = (uint8_t)(255.0f * (1.0f - progress));
+
+            // Skala layar diperbesar (w * 32.0f) agar sprite PNG terlihat nyata di layar HP!
+            float curSize = g_Particles[i].size * 32.0f * (0.75f + progress * 0.95f);
 
             RenderOneXLUSprite_Rotate_Aspect(
                 screenPos.x, screenPos.y, screenPos.z,
@@ -524,8 +594,8 @@ extern "C" void OnModLoad()
     cfgHitCooldownMs = cfg->Bind("HitCooldownMs", 650, "General");
     cfgChancePercent = cfg->Bind("SeverChancePercent", 85, "General");
     cfgSpawnLimbObjs = cfg->Bind("SpawnRollingLimbObjects", true, "General");
-    cfgBloodCount    = cfg->Bind("CustomBloodParticles", 16, "CustomTexture");
-    cfgBloodSize     = cfg->Bind("CustomBloodSize", 0.60f, "CustomTexture");
+    cfgBloodCount    = cfg->Bind("CustomBloodParticles", 18, "CustomTexture");
+    cfgBloodSize     = cfg->Bind("CustomBloodSize", 0.65f, "CustomTexture");
     cfg->Save();
 
     pGTASA = aml->GetLib("libGTASA.so");
@@ -538,14 +608,9 @@ extern "C" void OnModLoad()
     SET_TO(GetAnimHierarchyFromSkinClump,    aml->GetSym(hGTASA, "_Z29GetAnimHierarchyFromSkinClumpP7RpClump"));
     SET_TO(RpHAnimIDGetIndex,                aml->GetSym(hGTASA, "_Z17RpHAnimIDGetIndexP16RpHAnimHierarchyi"));
     SET_TO(RpHAnimHierarchyGetMatrixArray,   aml->GetSym(hGTASA, "_Z30RpHAnimHierarchyGetMatrixArrayP16RpHAnimHierarchy"));
+    SET_TO(FindGroundZForCoord,              aml->GetSym(hGTASA, "_ZN6CWorld19FindGroundZForCoordEff"));
+    SET_TO(RpClumpRender,                    aml->GetSym(hGTASA, "_Z13RpClumpRenderP7RpClump"));
     SET_TO(g_fx,                             aml->GetSym(hGTASA, "g_fx"));
-
-    SET_TO(CObject_Create,                   aml->GetSym(hGTASA, "_ZN7CObject6CreateEib"));
-    SET_TO(CWorld_Add,                       aml->GetSym(hGTASA, "_ZN6CWorld3AddEP7CEntity"));
-    SET_TO(CWorld_Remove,                    aml->GetSym(hGTASA, "_ZN6CWorld6RemoveEP7CEntity"));
-    SET_TO(CEntity_SetPosn,                  aml->GetSym(hGTASA, "_ZN7CEntity7SetPosnEfff"));
-    SET_TO(CStreaming_RequestModel,          aml->GetSym(hGTASA, "_ZN10CStreaming12RequestModelEii"));
-    SET_TO(CStreaming_LoadAllRequestedModels,aml->GetSym(hGTASA, "_ZN10CStreaming22LoadAllRequestedModelsEb"));
 
     SET_TO(RtPNGImageRead,                   aml->GetSym(hGTASA, "_Z14RtPNGImageReadPKc"));
     SET_TO(RwImageFindRasterFormat,          aml->GetSym(hGTASA, "_Z23RwImageFindRasterFormatP7RwImageiPiS1_S1_S1_"));
@@ -556,18 +621,3 @@ extern "C" void OnModLoad()
 
     SET_TO(CalcScreenCoors,                  aml->GetSym(hGTASA, "_ZN7CSprite15CalcScreenCoorsERK7CVectorPS0_PfS4_bb"));
     SET_TO(RenderOneXLUSprite_Rotate_Aspect, aml->GetSym(hGTASA, "_ZN7CSprite32RenderOneXLUSprite_Rotate_AspectEffffffhhhsffh"));
-    SET_TO(InitSpriteBuffer,                 aml->GetSym(hGTASA, "_ZN7CSprite16InitSpriteBufferEv"));
-    SET_TO(FlushSpriteBuffer,                aml->GetSym(hGTASA, "_ZN7CSprite17FlushSpriteBufferEv"));
-    SET_TO(RwRenderStateSet,                 aml->GetSym(hGTASA, "_Z16RwRenderStateSet13RwRenderStatePv"));
-
-    uintptr_t symDamageCalc = aml->GetSym(
-        hGTASA,
-        "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"
-    );
-    uintptr_t symPedRender = aml->GetSym(hGTASA, "_ZN4CPed6RenderEv");
-    uintptr_t symRenderEffects = aml->GetSym(hGTASA, "_Z13RenderEffectsv");
-
-    if (symDamageCalc)    HOOK(ComputeDamageResponse, symDamageCalc);
-    if (symPedRender)     HOOK(PedRender, symPedRender);
-    if (symRenderEffects) HOOK(RenderEffects, symRenderEffects);
-}
