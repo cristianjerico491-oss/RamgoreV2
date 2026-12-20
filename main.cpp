@@ -369,3 +369,83 @@ DECL_HOOKv(PedRender, void* ped)
     if (ped && IsPedValid(ped)) {
         for (int i = 0; MAX_GORE_PEDS > i; i++) {
             if (g_GorePeds[i].ped == ped) {
+                ApplySeveredLimbsVisual(ped, g_GorePeds[i].severedMask);
+                break;
+            }
+        }
+    }
+    PedRender(ped);
+}
+
+DECL_HOOKv(ComputeDamageResponse, void* calc, void* ped, void* damageResponse, bool bSpeak)
+{
+    ComputeDamageResponse(calc, ped, damageResponse, bSpeak);
+
+    if (!calc || !ped) return;
+    if (FindPlayerPed && ped == FindPlayerPed(-1)) return;
+
+    void* damager = *(void**)((uintptr_t)calc + OFF_CALC_DAMAGER);
+    int weaponType = *(int*)((uintptr_t)calc + OFF_CALC_WEAPON);
+    if (!damager) return;
+
+    uint8_t entityType = (*(uint8_t*)((uintptr_t)damager + OFF_ENTITY_TYPE)) & 0x07;
+    bool isVehicleHit = (entityType == 2) ||
+                        (weaponType == 49 || weaponType == 50 ||
+                         weaponType == WEAPON_RAMMEDBYCAR || weaponType == WEAPON_RUNOVERBYCAR);
+
+    if (!isVehicleHit) return;
+
+    float vx = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED);
+    float vy = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED + 4);
+    float vz = *(float*)((uintptr_t)damager + OFF_PHYS_SPEED + 8);
+    float rawSpeed = sqrtf(vx * vx + vy * vy + vz * vz);
+
+    float speedKmh = rawSpeed * 180.0f;
+    float minSpeed = cfgMinSpeedKmh ? cfgMinSpeedKmh->GetFloat() : 65.0f;
+
+    if (speedKmh >= minSpeed)
+    {
+        int chance = cfgChancePercent ? cfgChancePercent->GetInt() : 85;
+        if ((rand() % 100) < chance) {
+            SeverSingleRandomLimb(ped, vx, vy);
+        }
+    }
+}
+
+extern "C" void OnModLoad()
+{
+    srand(time(nullptr));
+    logger->SetTag("RamGore");
+
+    cfgMinSpeedKmh   = cfg->Bind("MinSpeedKmh", 65.0f, "General");
+    cfgHitCooldownMs = cfg->Bind("HitCooldownMs", 650, "General");
+    cfgChancePercent = cfg->Bind("SeverChancePercent", 85, "General");
+    cfgSpawnLimbObjs = cfg->Bind("SpawnRollingLimbObjects", true, "General");
+    cfgBloodCount    = cfg->Bind("BloodAmount", 24, "Effects");
+    cfg->Save();
+
+    pGTASA = aml->GetLib("libGTASA.so");
+    hGTASA = aml->GetLibHandle("libGTASA.so");
+    if (!pGTASA || !hGTASA) return;
+
+    SET_TO(FindPlayerPed,                  aml->GetSym(hGTASA, "_Z13FindPlayerPedi"));
+    SET_TO(RemoveBodyPart,                 aml->GetSym(hGTASA, "_ZN4CPed14RemoveBodyPartEia"));
+    SET_TO(AddBlood,                       aml->GetSym(hGTASA, "_ZN4Fx_c8AddBloodER7CVectorS1_if"));
+    SET_TO(GetAnimHierarchyFromSkinClump,  aml->GetSym(hGTASA, "_Z29GetAnimHierarchyFromSkinClumpP7RpClump"));
+    SET_TO(RpHAnimIDGetIndex,                aml->GetSym(hGTASA, "_Z17RpHAnimIDGetIndexP16RpHAnimHierarchyi"));
+    SET_TO(RpHAnimHierarchyGetMatrixArray, aml->GetSym(hGTASA, "_Z30RpHAnimHierarchyGetMatrixArrayP16RpHAnimHierarchy"));
+    SET_TO(FindGroundZForCoord,            aml->GetSym(hGTASA, "_ZN6CWorld19FindGroundZForCoordEff"));
+    SET_TO(RpClumpRender,                  aml->GetSym(hGTASA, "_Z13RpClumpRenderP7RpClump"));
+    SET_TO(g_fx,                           aml->GetSym(hGTASA, "g_fx"));
+
+    uintptr_t symDamageCalc = aml->GetSym(
+        hGTASA,
+        "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb"
+    );
+    uintptr_t symPedRender = aml->GetSym(hGTASA, "_ZN4CPed6RenderEv");
+    uintptr_t symRenderEffects = aml->GetSym(hGTASA, "_Z13RenderEffectsv");
+
+    if (symDamageCalc)    HOOK(ComputeDamageResponse, symDamageCalc);
+    if (symPedRender)     HOOK(PedRender, symPedRender);
+    if (symRenderEffects) HOOK(RenderEffects, symRenderEffects);
+}
